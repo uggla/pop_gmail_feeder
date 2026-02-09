@@ -28,6 +28,8 @@ tracing-subscriber = { version = "0.3.22", features = [
   "fmt",
   "time",
 ] }
+tracing-tree = "0.4.1"
+tracing-appender = "0.2.4"
 sha2 = "0.10.9"
 hex = "0.4.3"
 base64 = "0.22.1"

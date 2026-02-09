@@ -61,6 +61,9 @@ pub async fn process_account(
     account_id: &str,
     config: &ResolvedConfig,
 ) -> Result<()> {
+    let span = info_span!("process_account", account_id = %account_id);
+    let _guard = span.enter();
+
     let list = session.uidl().await?;
     let mut processed = 0u32;
 

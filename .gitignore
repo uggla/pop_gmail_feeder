@@ -9,3 +9,4 @@ token.json
 target/
 config/config.toml
 config/config.bak
+logs/
