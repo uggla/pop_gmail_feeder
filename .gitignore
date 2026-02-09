@@ -1,0 +1,8 @@
+.env
+secrets/
+state/
+*.db
+*.db-journal
+client_secret.json
+token.json
+target/

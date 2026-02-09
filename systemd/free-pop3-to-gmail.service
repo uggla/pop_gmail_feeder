@@ -1,0 +1,13 @@
+[Unit]
+Description=Free POP3 to Gmail importer
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/free-pop3-to-gmail
+EnvironmentFile=/opt/free-pop3-to-gmail/systemd/free-pop3-to-gmail.env
+ExecStart=/opt/free-pop3-to-gmail/free-pop3-to-gmail
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,25 @@
+[gmail]
+label_name = "Imported/Free"
+oauth_client_secret_path = "secrets/client_secret.json"
+oauth_token_cache_path = "secrets/token.json"
+
+[service]
+db_path = "state/state.db"
+max_messages_per_run = 200
+
+[pop3]
+delete_after_success = true
+
+[[pop3.accounts]]
+id = "free_rene"
+host = "pop.free.fr"
+port = 995
+username = "rene@free.fr"
+password_env = "POP_PASS_RENE"
+
+[[pop3.accounts]]
+id = "free_asso"
+host = "pop.free.fr"
+port = 995
+username = "asso@free.fr"
+password_env = "POP_PASS_ASSO"
