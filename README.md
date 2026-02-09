@@ -94,7 +94,7 @@ cargo test
 
 ## Notes
 
-- The Gmail label is created automatically if it does not exist.
+- The Gmail label is created automatically if it does not exist, using `label_name/account_id`.
 - `internalDateSource=dateHeader` is used to preserve the original date.
 - Useful options (for tests):
 - `gmail.base_url` to point to a mock

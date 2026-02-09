@@ -1,4 +1,5 @@
 [gmail]
+# Each account will be labeled as "<label_name>/<account_id>"
 label_name = "Imported/Free"
 oauth_client_secret_path = "secrets/client_secret.json"
 oauth_token_cache_path = "secrets/token.json"

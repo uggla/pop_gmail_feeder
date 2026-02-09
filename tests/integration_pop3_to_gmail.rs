@@ -94,7 +94,7 @@ async fn pop3_to_gmail_success_path() {
         .and(path("/gmail/v1/users/me/labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "label1",
-            "name": "Imported/Free"
+            "name": "Imported/Free/acc1"
         })))
         .mount(&mock)
         .await;
@@ -122,7 +122,7 @@ async fn pop3_to_gmail_success_path() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free").await.unwrap();
+    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -180,7 +180,7 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
         .and(path("/gmail/v1/users/me/labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "label1",
-            "name": "Imported/Free"
+            "name": "Imported/Free/acc1"
         })))
         .mount(&mock)
         .await;
@@ -208,7 +208,7 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free").await.unwrap();
+    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -265,7 +265,7 @@ async fn restart_skips_same_uidl() {
         .and(path("/gmail/v1/users/me/labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "label1",
-            "name": "Imported/Free"
+            "name": "Imported/Free/acc1"
         })))
         .mount(&mock)
         .await;
@@ -291,7 +291,7 @@ async fn restart_skips_same_uidl() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free").await.unwrap();
+    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -361,7 +361,7 @@ async fn same_sha_different_uidl_skips_import() {
         .and(path("/gmail/v1/users/me/labels"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "id": "label1",
-            "name": "Imported/Free"
+            "name": "Imported/Free/acc1"
         })))
         .mount(&mock)
         .await;
@@ -387,7 +387,7 @@ async fn same_sha_different_uidl_skips_import() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free").await.unwrap();
+    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {

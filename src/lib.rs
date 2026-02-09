@@ -16,11 +16,13 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     state.init().await?;
 
     let gmail = GmailClient::new_from_oauth(&config.gmail).await?;
-    let label_id = gmail.ensure_label(&config.gmail.label_name).await?;
 
     for account in &config.pop3.accounts {
         let span = info_span!("account", account_id = %account.id);
         let _guard = span.enter();
+
+        let label_name = format!("{}/{}", config.gmail.label_name, account.id);
+        let label_id = gmail.ensure_label(&label_name).await?;
 
         match Pop3Session::connect(account, config.pop3.use_tls, config.pop3.insecure_tls)
             .await
