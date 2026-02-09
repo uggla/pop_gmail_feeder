@@ -11,7 +11,7 @@ max_messages_per_run = 200
 # polling_interval_seconds = 300
 
 [pop3]
-delete_after_success = true
+delete_after_success = false
 # use_tls = true
 # insecure_tls = false
 
