@@ -92,9 +92,7 @@ pub async fn process_account(
         };
 
         let sha256 = hash::sha256_hex(&raw);
-        let sha256_prefix = &sha256[..12.min(sha256.len())];
-        tracing::Span::current().record("sha256_prefix", sha256_prefix);
-        info!(sha256_prefix = %sha256_prefix);
+        record_sha256_prefix(&sha256);
 
         if state.is_done_by_sha256(account_id, &sha256).await? {
             continue;
@@ -103,8 +101,7 @@ pub async fn process_account(
         state.mark_pending(account_id, &msg.uidl, &sha256).await?;
 
         let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
-        tracing::Span::current().record("gmail_msg_id", gmail_msg_id.as_str());
-        info!(gmail_msg_id = %gmail_msg_id);
+        record_gmail_msg_id(&gmail_msg_id);
 
         apply_label(gmail, &gmail_msg_id, label_id).await?;
 
@@ -125,19 +122,33 @@ pub async fn process_account(
 
 #[instrument(skip(gmail, label_id), fields(gmail_msg_id = %gmail_msg_id))]
 async fn apply_label(gmail: &GmailClient, gmail_msg_id: &str, label_id: &str) -> Result<()> {
+    let start = std::time::Instant::now();
     gmail
         .add_label(gmail_msg_id, label_id)
         .await
         .context("gmail label")?;
-    info!("applied");
+    info!(elapsed_secs = start.elapsed().as_secs_f64(), "applied");
     Ok(())
 }
 
 #[instrument(skip(session), fields(msg_num = msg_num))]
 async fn dele(session: &mut Pop3Session, msg_num: u32) {
+    let start = std::time::Instant::now();
     if let Err(err) = session.dele(msg_num).await {
         error!(error = %err, "dele failed");
     } else {
-        info!("deleted");
+        info!(elapsed_secs = start.elapsed().as_secs_f64(), "deleted");
     }
+}
+
+fn record_sha256_prefix(sha256: &str) -> String {
+    let prefix = sha256[..12.min(sha256.len())].to_string();
+    tracing::Span::current().record("sha256_prefix", prefix.as_str());
+    info!(sha256_prefix = %prefix);
+    prefix
+}
+
+fn record_gmail_msg_id(gmail_msg_id: &str) {
+    tracing::Span::current().record("gmail_msg_id", gmail_msg_id);
+    info!(gmail_msg_id = %gmail_msg_id);
 }
