@@ -109,8 +109,6 @@ fn validate_config(cfg: &AppConfig) -> Result<()> {
     }
 
     ensure_file_exists(&cfg.gmail.oauth_client_secret_path)?;
-    ensure_file_exists(&cfg.gmail.oauth_token_cache_path)?;
-
     Ok(())
 }
 
