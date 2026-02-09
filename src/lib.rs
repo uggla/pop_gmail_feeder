@@ -9,7 +9,7 @@ use crate::gmail::GmailClient;
 use crate::pop3::Pop3Session;
 use crate::state::StateStore;
 use anyhow::{Context, Result};
-use tracing::{error, info_span, warn};
+use tracing::{error, info, info_span, instrument, warn};
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     let state = StateStore::new(&config.service.db_path).await?;
@@ -18,9 +18,6 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     let gmail = GmailClient::new_from_oauth(&config.gmail).await?;
 
     for account in &config.pop3.accounts {
-        let span = info_span!("account", account_id = %account.id);
-        let _guard = span.enter();
-
         let label_name = format!("{}/{}", config.gmail.label_name, account.id);
         let label_id = gmail.ensure_label(&label_name).await?;
 
@@ -53,6 +50,7 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     Ok(())
 }
 
+#[instrument(skip(session, state, gmail, config, label_id), fields(account_id = %account_id))]
 pub async fn process_account(
     session: &mut Pop3Session,
     state: &StateStore,
@@ -61,9 +59,7 @@ pub async fn process_account(
     account_id: &str,
     config: &ResolvedConfig,
 ) -> Result<()> {
-    let span = info_span!("process_account", account_id = %account_id);
-    let _guard = span.enter();
-
+    let start = std::time::Instant::now();
     let list = session.uidl().await?;
     let mut processed = 0u32;
 
@@ -98,7 +94,7 @@ pub async fn process_account(
         let sha256 = hash::sha256_hex(&raw);
         let sha256_prefix = &sha256[..12.min(sha256.len())];
         tracing::Span::current().record("sha256_prefix", sha256_prefix);
-        tracing::info!(sha256_prefix = %sha256_prefix);
+        info!(sha256_prefix = %sha256_prefix);
 
         if state.is_done_by_sha256(account_id, &sha256).await? {
             continue;
@@ -108,25 +104,40 @@ pub async fn process_account(
 
         let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
         tracing::Span::current().record("gmail_msg_id", gmail_msg_id.as_str());
-        tracing::info!(gmail_msg_id = %gmail_msg_id);
+        info!(gmail_msg_id = %gmail_msg_id);
 
-        gmail
-            .add_label(&gmail_msg_id, label_id)
-            .await
-            .context("gmail label")?;
+        apply_label(gmail, &gmail_msg_id, label_id).await?;
 
         state
             .mark_done(account_id, &msg.uidl, &sha256, &gmail_msg_id)
             .await?;
 
-        if config.pop3.delete_after_success
-            && let Err(err) = session.dele(msg.msg_num).await
-        {
-            error!(error = %err, "dele failed");
+        if config.pop3.delete_after_success {
+            dele(session, msg.msg_num).await;
         }
 
         processed += 1;
     }
 
+    info!(elapsed_secs = start.elapsed().as_secs_f64(), "process_account_done");
     Ok(())
+}
+
+#[instrument(skip(gmail, label_id), fields(gmail_msg_id = %gmail_msg_id))]
+async fn apply_label(gmail: &GmailClient, gmail_msg_id: &str, label_id: &str) -> Result<()> {
+    gmail
+        .add_label(gmail_msg_id, label_id)
+        .await
+        .context("gmail label")?;
+    info!("applied");
+    Ok(())
+}
+
+#[instrument(skip(session), fields(msg_num = msg_num))]
+async fn dele(session: &mut Pop3Session, msg_num: u32) {
+    if let Err(err) = session.dele(msg_num).await {
+        error!(error = %err, "dele failed");
+    } else {
+        info!("deleted");
+    }
 }
