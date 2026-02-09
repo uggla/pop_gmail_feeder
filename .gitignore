@@ -1,5 +1,6 @@
 .env
 secrets/
+!secrets/*.example
 state/
 *.db
 *.db-journal

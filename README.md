@@ -12,6 +12,7 @@ Rust service that polls multiple Free POP3 accounts, imports messages into Gmail
 
 - `config/config.toml` (example in `config/config.example.toml`)
 - `.env` (example in `.env.example`)
+- `secrets/client_secret.json` (example in `secrets/client_secret.json.example`)
 
 Load order:
 
@@ -26,6 +27,24 @@ Load order:
 POP_PASS_RENE=...
 POP_PASS_ASSO=...
 RUST_LOG=info
+```
+
+### Example `client_secret.json`
+
+```json
+{
+  "installed": {
+    "client_id": "YOUR_CLIENT_ID.apps.googleusercontent.com",
+    "project_id": "your-project-id",
+    "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+    "token_uri": "https://oauth2.googleapis.com/token",
+    "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+    "client_secret": "YOUR_CLIENT_SECRET",
+    "redirect_uris": [
+      "http://localhost"
+    ]
+  }
+}
 ```
 
 ### Startup validation
