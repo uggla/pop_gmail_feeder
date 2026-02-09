@@ -18,7 +18,10 @@ async fn main() -> Result<()> {
 
     let tree_layer = tracing_tree::HierarchicalLayer::new(2)
         .with_writer(non_blocking)
-        .with_ansi(false);
+        .with_ansi(false)
+        .with_indent_lines(true)
+        .with_bracketed_fields(true)
+        .with_timer(tracing_tree::time::LocalDateTime::default());
 
     let stdout_layer = tracing_subscriber::fmt::layer();
 

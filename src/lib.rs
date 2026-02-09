@@ -98,6 +98,7 @@ pub async fn process_account(
         let sha256 = hash::sha256_hex(&raw);
         let sha256_prefix = &sha256[..12.min(sha256.len())];
         tracing::Span::current().record("sha256_prefix", sha256_prefix);
+        tracing::info!(sha256_prefix = %sha256_prefix);
 
         if state.is_done_by_sha256(account_id, &sha256).await? {
             continue;
@@ -107,6 +108,7 @@ pub async fn process_account(
 
         let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
         tracing::Span::current().record("gmail_msg_id", gmail_msg_id.as_str());
+        tracing::info!(gmail_msg_id = %gmail_msg_id);
 
         gmail
             .add_label(&gmail_msg_id, label_id)
