@@ -61,7 +61,7 @@ pub struct GmailClient {
 impl GmailClient {
     pub async fn new_from_oauth(config: &GmailConfig) -> Result<Self> {
         let secret = read_application_secret(&config.oauth_client_secret_path).await?;
-        let auth = InstalledFlowAuthenticator::builder(secret, InstalledFlowReturnMethod::Interactive)
+        let auth = InstalledFlowAuthenticator::builder(secret, InstalledFlowReturnMethod::HTTPRedirect)
             .persist_tokens_to_disk(&config.oauth_token_cache_path)
             .build()
             .await?;
