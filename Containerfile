@@ -5,7 +5,7 @@ WORKDIR /app
 
 # Install build dependencies
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config ca-certificates \
+    && apt-get install -y --no-install-recommends pkg-config ca-certificates libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Pre-cache dependencies
