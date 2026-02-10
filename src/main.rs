@@ -20,6 +20,7 @@ async fn main() -> Result<()> {
         .with_writer(non_blocking)
         .with_ansi(false)
         .with_indent_lines(true)
+        .with_indent_amount(4)
         .with_bracketed_fields(true)
         .with_timer(tracing_tree::time::LocalDateTime::default());
 

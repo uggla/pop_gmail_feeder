@@ -122,7 +122,8 @@ async fn pop3_to_gmail_success_path() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -154,7 +155,15 @@ async fn pop3_to_gmail_success_path() {
     let mut session = Pop3Session::connect(account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    process_account(&mut session, &state, &gmail, &label_id, &account.id, &cfg)
+    process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account.id,
+        &cfg,
+    )
         .await
         .unwrap();
     session.quit().await.unwrap();
@@ -208,7 +217,8 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -240,7 +250,16 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
     let mut session = Pop3Session::connect(account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    let result = process_account(&mut session, &state, &gmail, &label_id, &account.id, &cfg).await;
+    let result = process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account.id,
+        &cfg,
+    )
+    .await;
     assert!(result.is_err());
     session.quit().await.unwrap();
 
@@ -291,7 +310,8 @@ async fn restart_skips_same_uidl() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -325,7 +345,15 @@ async fn restart_skips_same_uidl() {
     let mut session = Pop3Session::connect(&account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    process_account(&mut session, &state, &gmail, &label_id, &account.id, &cfg)
+    process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account.id,
+        &cfg,
+    )
         .await
         .unwrap();
     session.quit().await.unwrap();
@@ -336,7 +364,15 @@ async fn restart_skips_same_uidl() {
     let mut session2 = Pop3Session::connect(&account2, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    process_account(&mut session2, &state, &gmail, &label_id, &account2.id, &cfg)
+    process_account(
+        &mut session2,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account2.id,
+        &cfg,
+    )
         .await
         .unwrap();
     session2.quit().await.unwrap();
@@ -387,7 +423,8 @@ async fn same_sha_different_uidl_skips_import() {
     state.init().await.unwrap();
 
     let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
-    let label_id = gmail.ensure_label("Imported/Free/acc1").await.unwrap();
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
 
     let cfg = ResolvedConfig {
         gmail: GmailConfig {
@@ -421,7 +458,15 @@ async fn same_sha_different_uidl_skips_import() {
     let mut session = Pop3Session::connect(&account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    process_account(&mut session, &state, &gmail, &label_id, &account.id, &cfg)
+    process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account.id,
+        &cfg,
+    )
         .await
         .unwrap();
     session.quit().await.unwrap();
@@ -432,7 +477,15 @@ async fn same_sha_different_uidl_skips_import() {
     let mut session2 = Pop3Session::connect(&account2, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
-    process_account(&mut session2, &state, &gmail, &label_id, &account2.id, &cfg)
+    process_account(
+        &mut session2,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account2.id,
+        &cfg,
+    )
         .await
         .unwrap();
     session2.quit().await.unwrap();

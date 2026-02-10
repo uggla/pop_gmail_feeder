@@ -9,7 +9,7 @@ use crate::gmail::GmailClient;
 use crate::pop3::Pop3Session;
 use crate::state::StateStore;
 use anyhow::{Context, Result};
-use tracing::{error, info, info_span, instrument, warn};
+use tracing::{error, info, info_span, instrument, warn, Instrument};
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     let state = StateStore::new(&config.service.db_path).await?;
@@ -30,6 +30,7 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
                     &state,
                     &gmail,
                     &label_id,
+                    &label_name,
                     &account.id,
                     config,
                 )
@@ -56,6 +57,7 @@ pub async fn process_account(
     state: &StateStore,
     gmail: &GmailClient,
     label_id: &str,
+    label_name: &str,
     account_id: &str,
     config: &ResolvedConfig,
 ) -> Result<()> {
@@ -77,67 +79,74 @@ pub async fn process_account(
             sha256_prefix = tracing::field::Empty,
             gmail_msg_id = tracing::field::Empty
         );
-        let _guard = span.enter();
-
-        if state.is_done_by_uidl(account_id, &msg.uidl).await? {
-            continue;
-        }
-
-        let raw = match session.retr(msg.msg_num).await {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                warn!(error = %err, "retr failed");
-                continue;
+        let processed_one: Result<bool> = async {
+            if state.is_done_by_uidl(account_id, &msg.uidl).await? {
+                return Ok(false);
             }
-        };
 
-        let sha256 = hash::sha256_hex(&raw);
-        record_sha256_prefix(&sha256);
+            let raw = match session.retr(msg.msg_num).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    warn!(error = %err, "retr failed");
+                    return Ok(false);
+                }
+            };
 
-        if state.is_done_by_sha256(account_id, &sha256).await? {
-            continue;
+            let sha256 = hash::sha256_hex(&raw);
+            record_sha256_prefix(&sha256);
+
+            if state.is_done_by_sha256(account_id, &sha256).await? {
+                return Ok(false);
+            }
+
+            state.mark_pending(account_id, &msg.uidl, &sha256).await?;
+
+            let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
+            record_gmail_msg_id(&gmail_msg_id);
+
+            apply_label(gmail, &gmail_msg_id, label_id, label_name).await?;
+
+            state
+                .mark_done(account_id, &msg.uidl, &sha256, &gmail_msg_id)
+                .await?;
+
+            if config.pop3.delete_after_success {
+                dele(session, msg.msg_num).await;
+            }
+
+            Ok(true)
         }
+        .instrument(span)
+        .await;
 
-        state.mark_pending(account_id, &msg.uidl, &sha256).await?;
-
-        let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
-        record_gmail_msg_id(&gmail_msg_id);
-
-        apply_label(gmail, &gmail_msg_id, label_id).await?;
-
-        state
-            .mark_done(account_id, &msg.uidl, &sha256, &gmail_msg_id)
-            .await?;
-
-        if config.pop3.delete_after_success {
-            dele(session, msg.msg_num).await;
+        if processed_one? {
+            processed += 1;
         }
-
-        processed += 1;
     }
 
     info!(elapsed_secs = start.elapsed().as_secs_f64(), "process_account_done");
     Ok(())
 }
 
-#[instrument(skip(gmail, label_id), fields(gmail_msg_id = %gmail_msg_id))]
-async fn apply_label(gmail: &GmailClient, gmail_msg_id: &str, label_id: &str) -> Result<()> {
-    let start = std::time::Instant::now();
+async fn apply_label(
+    gmail: &GmailClient,
+    gmail_msg_id: &str,
+    label_id: &str,
+    label_name: &str,
+) -> Result<()> {
     gmail
         .add_label(gmail_msg_id, label_id)
         .await
         .context("gmail label")?;
-    info!(elapsed_secs = start.elapsed().as_secs_f64(), "applied");
+    info!(label = %label_name, "applied");
     Ok(())
 }
 
-#[instrument(skip(session), fields(msg_num = msg_num))]
 async fn dele(session: &mut Pop3Session, msg_num: u32) {
-    let start = std::time::Instant::now();
     if let Err(err) = session.dele(msg_num).await {
         error!(error = %err, "dele failed");
     } else {
-        info!(elapsed_secs = start.elapsed().as_secs_f64(), "deleted");
+        info!(msg_num = msg_num, "deleted");
     }
 }
 
