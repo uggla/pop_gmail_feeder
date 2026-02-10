@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM docker.io/rust:1.93-slim AS build
+FROM docker.io/rust:1.93-slim-trixie AS build
 
 WORKDIR /app
 
@@ -17,10 +17,10 @@ COPY tests ./tests
 RUN cargo build --release
 
 # Runtime image
-FROM docker.io/debian:bookworm-slim AS runtime
+FROM docker.io/debian:trixie-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
+    && apt-get install -y --no-install-recommends ca-certificates openssl\
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
