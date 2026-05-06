@@ -27,6 +27,12 @@ pub struct ServiceConfig {
     pub db_path: PathBuf,
     pub max_messages_per_run: Option<u32>,
     pub polling_interval_seconds: Option<u64>,
+    #[serde(default = "default_worker_count")]
+    pub worker_count: usize,
+}
+
+fn default_worker_count() -> usize {
+    4
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +105,10 @@ fn load_app_config(path: &Path) -> Result<AppConfig> {
 fn validate_config(cfg: &AppConfig) -> Result<()> {
     if cfg.pop3.accounts.is_empty() {
         return Err(anyhow!("pop3.accounts must not be empty"));
+    }
+
+    if cfg.service.worker_count == 0 {
+        return Err(anyhow!("service.worker_count must be greater than 0"));
     }
 
     let mut ids = HashSet::new();
@@ -201,6 +211,7 @@ oauth_token_cache_path = "{}"
 
 [service]
 db_path = "state/state.db"
+worker_count = 4
 
 [pop3]
 delete_after_success = true
@@ -232,6 +243,7 @@ password_env = "POP_PASS_TEST"
         assert_eq!(cfg.pop3.accounts.len(), 1);
         assert_eq!(cfg.gmail.label_name, "Imported/Free");
         assert_eq!(cfg.service.max_messages_per_run, Some(123));
+        assert_eq!(cfg.service.worker_count, 4);
     }
 
     #[test]

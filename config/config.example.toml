@@ -7,6 +7,7 @@ oauth_token_cache_path = "secrets/token.json"
 
 [service]
 db_path = "state/state.db"
+worker_count = 4
 max_messages_per_run = 200
 # polling_interval_seconds = 300
 

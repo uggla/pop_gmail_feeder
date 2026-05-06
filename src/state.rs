@@ -3,6 +3,13 @@ use sqlx::{sqlite::SqliteConnectOptions, sqlite::SqlitePoolOptions, SqlitePool};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingClaim {
+    Claimed,
+    AlreadyDoneByUidl,
+    DuplicateSha,
+}
+
 #[derive(Clone)]
 pub struct StateStore {
     pool: SqlitePool,
@@ -90,6 +97,63 @@ impl StateStore {
         Ok(())
     }
 
+    pub async fn claim_pending(
+        &self,
+        account_id: &str,
+        uidl: &str,
+        sha256: &str,
+    ) -> Result<PendingClaim> {
+        let mut tx = self.pool.begin().await?;
+
+        let uidl_status = sqlx::query_scalar::<_, String>(
+            "SELECT status FROM processed WHERE account_id = ? AND uidl = ?",
+        )
+        .bind(account_id)
+        .bind(uidl)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if matches!(uidl_status.as_deref(), Some("done")) {
+            tx.commit().await?;
+            return Ok(PendingClaim::AlreadyDoneByUidl);
+        }
+
+        let sha_row = sqlx::query_as::<_, (String, String)>(
+            "SELECT uidl, status FROM processed WHERE account_id = ? AND sha256 = ?",
+        )
+        .bind(account_id)
+        .bind(sha256)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some((existing_uidl, _)) = sha_row
+            && existing_uidl != uidl
+        {
+            tx.commit().await?;
+            return Ok(PendingClaim::DuplicateSha);
+        }
+
+        let now = now_ts();
+        sqlx::query(
+            r#"
+            INSERT INTO processed (account_id, uidl, sha256, status, gmail_msg_id, created_at, updated_at)
+            VALUES (?, ?, ?, 'pending', NULL, ?, ?)
+            ON CONFLICT(account_id, uidl)
+            DO UPDATE SET sha256 = excluded.sha256,
+                          status = 'pending',
+                          updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(account_id)
+        .bind(uidl)
+        .bind(sha256)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(PendingClaim::Claimed)
+    }
+
     pub async fn mark_done(
         &self,
         account_id: &str,
@@ -157,7 +221,7 @@ fn now_ts() -> i64 {
 
 #[cfg(test)]
 mod tests {
-    use super::StateStore;
+    use super::{PendingClaim, StateStore};
     use tempfile::tempdir;
 
     #[tokio::test]
@@ -193,5 +257,19 @@ mod tests {
             .unwrap();
         assert!(store.is_done_by_uidl("acc", "uidl1").await.unwrap());
         assert!(store.is_done_by_sha256("acc", "sha1").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn claim_pending_detects_duplicate_sha() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("state.db");
+        let store = StateStore::new(&db_path).await.unwrap();
+        store.init().await.unwrap();
+
+        let claim1 = store.claim_pending("acc", "uidl1", "sha1").await.unwrap();
+        let claim2 = store.claim_pending("acc", "uidl2", "sha1").await.unwrap();
+
+        assert_eq!(claim1, PendingClaim::Claimed);
+        assert_eq!(claim2, PendingClaim::DuplicateSha);
     }
 }

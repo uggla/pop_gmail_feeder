@@ -7,8 +7,9 @@ pub mod state;
 use crate::config::ResolvedConfig;
 use crate::gmail::GmailClient;
 use crate::pop3::Pop3Session;
-use crate::state::StateStore;
+use crate::state::{PendingClaim, StateStore};
 use anyhow::{Context, Result};
+use tokio::task::JoinSet;
 use tracing::{error, info, info_span, instrument, warn, Instrument};
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
@@ -31,7 +32,7 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
                     &gmail,
                     &label_id,
                     &label_name,
-                    &account.id,
+                    account,
                     config,
                 )
                 .await
@@ -51,39 +52,99 @@ pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     Ok(())
 }
 
-#[instrument(skip(session, state, gmail, config, label_id), fields(account_id = %account_id))]
+#[instrument(skip(session, state, gmail, account, config, label_id), fields(account_id = %account.id))]
 pub async fn process_account(
     session: &mut Pop3Session,
     state: &StateStore,
     gmail: &GmailClient,
     label_id: &str,
     label_name: &str,
-    account_id: &str,
+    account: &crate::config::ResolvedPop3Account,
     config: &ResolvedConfig,
 ) -> Result<()> {
     let start = std::time::Instant::now();
     let list = session.uidl().await?;
+    let max_messages = config.service.max_messages_per_run;
+    let worker_count = config.service.worker_count;
     let mut processed = 0u32;
+    let mut join_set = JoinSet::new();
+    let mut iter = list.into_iter();
 
-    for msg in list {
-        if let Some(max) = config.service.max_messages_per_run
-            && processed >= max
-        {
+    loop {
+        while join_set.len() < worker_count {
+            if let Some(max) = max_messages
+                && processed >= max
+            {
+                break;
+            }
+
+            let Some(msg) = iter.next() else {
+                break;
+            };
+
+            join_set.spawn(process_message(
+                account.clone(),
+                msg,
+                state.clone(),
+                gmail.clone(),
+                label_id.to_string(),
+                label_name.to_string(),
+                config.pop3.delete_after_success,
+                config.pop3.use_tls,
+                config.pop3.insecure_tls,
+            ));
+        }
+
+        if join_set.is_empty() {
             break;
         }
 
-        let span = info_span!(
-            "message",
-            uidl = %msg.uidl,
-            msg_num = msg.msg_num,
-            sha256_prefix = tracing::field::Empty,
-            gmail_msg_id = tracing::field::Empty
-        );
-        let processed_one: Result<bool> = async {
-            if state.is_done_by_uidl(account_id, &msg.uidl).await? {
-                return Ok(false);
-            }
+        if join_processed_result(&mut join_set).await? {
+            processed += 1;
+        }
+    }
 
+    info!(elapsed_secs = start.elapsed().as_secs_f64(), "process_account_done");
+    Ok(())
+}
+
+async fn join_processed_result(join_set: &mut JoinSet<Result<bool>>) -> Result<bool> {
+    match join_set.join_next().await {
+        Some(Ok(Ok(processed))) => Ok(processed),
+        Some(Ok(Err(err))) => Err(err),
+        Some(Err(err)) => Err(err.into()),
+        None => Ok(false),
+    }
+}
+
+async fn process_message(
+    account: crate::config::ResolvedPop3Account,
+    msg: crate::pop3::Pop3Message,
+    state: StateStore,
+    gmail: GmailClient,
+    label_id: String,
+    label_name: String,
+    delete_after_success: bool,
+    use_tls: bool,
+    insecure_tls: bool,
+) -> Result<bool> {
+    let account_id = account.id.clone();
+    let span = info_span!(
+        "message",
+        account_id = %account_id,
+        uidl = %msg.uidl,
+        msg_num = msg.msg_num,
+        sha256_prefix = tracing::field::Empty,
+        gmail_msg_id = tracing::field::Empty
+    );
+
+    async move {
+        if state.is_done_by_uidl(&account_id, &msg.uidl).await? {
+            return Ok(false);
+        }
+
+        let mut session = Pop3Session::connect(&account, use_tls, insecure_tls).await?;
+        let result: Result<bool> = async {
             let raw = match session.retr(msg.msg_num).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
@@ -95,37 +156,38 @@ pub async fn process_account(
             let sha256 = hash::sha256_hex(&raw);
             record_sha256_prefix(&sha256);
 
-            if state.is_done_by_sha256(account_id, &sha256).await? {
-                return Ok(false);
+            match state.claim_pending(&account_id, &msg.uidl, &sha256).await? {
+                PendingClaim::AlreadyDoneByUidl | PendingClaim::DuplicateSha => {
+                    return Ok(false);
+                }
+                PendingClaim::Claimed => {}
             }
-
-            state.mark_pending(account_id, &msg.uidl, &sha256).await?;
 
             let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
             record_gmail_msg_id(&gmail_msg_id);
 
-            apply_label(gmail, &gmail_msg_id, label_id, label_name).await?;
+            apply_label(&gmail, &gmail_msg_id, &label_id, &label_name).await?;
 
             state
-                .mark_done(account_id, &msg.uidl, &sha256, &gmail_msg_id)
+                .mark_done(&account_id, &msg.uidl, &sha256, &gmail_msg_id)
                 .await?;
 
-            if config.pop3.delete_after_success {
-                dele(session, msg.msg_num).await;
+            if delete_after_success {
+                dele(&mut session, msg.msg_num).await;
             }
 
             Ok(true)
         }
-        .instrument(span)
         .await;
 
-        if processed_one? {
-            processed += 1;
+        if let Err(err) = session.quit().await {
+            warn!(error = %err, "pop3 quit failed");
         }
-    }
 
-    info!(elapsed_secs = start.elapsed().as_secs_f64(), "process_account_done");
-    Ok(())
+        result
+    }
+    .instrument(span)
+    .await
 }
 
 async fn apply_label(

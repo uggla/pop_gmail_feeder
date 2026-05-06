@@ -5,77 +5,111 @@ use free_pop3_to_gmail::process_account;
 use free_pop3_to_gmail::state::StateStore;
 use secrecy::SecretString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::time::{sleep, Duration};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn start_fake_pop3(messages: Vec<(u32, String, Vec<u8>)>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let (addr, commands, _) =
+        start_fake_pop3_with_options(messages, Duration::ZERO).await;
+    (addr, commands)
+}
+
+async fn start_fake_pop3_with_options(
+    messages: Vec<(u32, String, Vec<u8>)>,
+    retr_delay: Duration,
+) -> (String, Arc<Mutex<Vec<String>>>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let commands = Arc::new(Mutex::new(Vec::new()));
-    let commands_clone = commands.clone();
+    let max_concurrent_retr = Arc::new(AtomicUsize::new(0));
+    let in_flight_retr = Arc::new(AtomicUsize::new(0));
 
-    tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let mut reader = BufReader::new(stream);
-        let mut line = String::new();
+    tokio::spawn({
+        let messages = Arc::new(messages);
+        let commands = commands.clone();
+        let max_concurrent_retr = max_concurrent_retr.clone();
+        let in_flight_retr = in_flight_retr.clone();
 
-        {
-            let stream = reader.get_mut();
-            stream.write_all(b"+OK fake pop3\r\n").await.unwrap();
-            stream.flush().await.unwrap();
-        }
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let messages = messages.clone();
+                let commands = commands.clone();
+                let max_concurrent_retr = max_concurrent_retr.clone();
+                let in_flight_retr = in_flight_retr.clone();
 
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await.unwrap();
-            if n == 0 {
-                break;
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let mut line = String::new();
+
+                    {
+                        let stream = reader.get_mut();
+                        stream.write_all(b"+OK fake pop3\r\n").await.unwrap();
+                        stream.flush().await.unwrap();
+                    }
+
+                    loop {
+                        line.clear();
+                        let n = reader.read_line(&mut line).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        let cmd = line.trim_end_matches(['\r', '\n']).to_string();
+                        commands.lock().unwrap().push(cmd.clone());
+
+                        if cmd.starts_with("USER") || cmd.starts_with("PASS") {
+                            let stream = reader.get_mut();
+                            stream.write_all(b"+OK\r\n").await.unwrap();
+                        } else if cmd == "UIDL" {
+                            let stream = reader.get_mut();
+                            stream.write_all(b"+OK\r\n").await.unwrap();
+                            for (num, uidl, _) in messages.iter() {
+                                let line = format!("{} {}\r\n", num, uidl);
+                                stream.write_all(line.as_bytes()).await.unwrap();
+                            }
+                            stream.write_all(b".\r\n").await.unwrap();
+                        } else if cmd.starts_with("RETR") {
+                            let current = in_flight_retr.fetch_add(1, Ordering::SeqCst) + 1;
+                            max_concurrent_retr.fetch_max(current, Ordering::SeqCst);
+                            if !retr_delay.is_zero() {
+                                sleep(retr_delay).await;
+                            }
+
+                            let stream = reader.get_mut();
+                            stream.write_all(b"+OK\r\n").await.unwrap();
+                            let parts: Vec<&str> = cmd.split_whitespace().collect();
+                            let msg_num: u32 = parts[1].parse().unwrap();
+                            let msg = messages.iter().find(|(n, _, _)| *n == msg_num).unwrap();
+                            stream.write_all(&msg.2).await.unwrap();
+                            if !msg.2.ends_with(b"\r\n") {
+                                stream.write_all(b"\r\n").await.unwrap();
+                            }
+                            stream.write_all(b".\r\n").await.unwrap();
+                            in_flight_retr.fetch_sub(1, Ordering::SeqCst);
+                        } else if cmd.starts_with("DELE") {
+                            let stream = reader.get_mut();
+                            stream.write_all(b"+OK\r\n").await.unwrap();
+                        } else if cmd == "QUIT" {
+                            let stream = reader.get_mut();
+                            stream.write_all(b"+OK\r\n").await.unwrap();
+                            break;
+                        } else {
+                            let stream = reader.get_mut();
+                            stream.write_all(b"-ERR\r\n").await.unwrap();
+                        }
+                        reader.get_mut().flush().await.unwrap();
+                    }
+                });
             }
-            let cmd = line.trim_end_matches(['\r', '\n']).to_string();
-            commands_clone.lock().unwrap().push(cmd.clone());
-
-            if cmd.starts_with("USER") || cmd.starts_with("PASS") {
-                let stream = reader.get_mut();
-                stream.write_all(b"+OK\r\n").await.unwrap();
-            } else if cmd == "UIDL" {
-                let stream = reader.get_mut();
-                stream.write_all(b"+OK\r\n").await.unwrap();
-                for (num, uidl, _) in &messages {
-                    let line = format!("{} {}\r\n", num, uidl);
-                    stream.write_all(line.as_bytes()).await.unwrap();
-                }
-                stream.write_all(b".\r\n").await.unwrap();
-            } else if cmd.starts_with("RETR") {
-                let stream = reader.get_mut();
-                stream.write_all(b"+OK\r\n").await.unwrap();
-                let parts: Vec<&str> = cmd.split_whitespace().collect();
-                let msg_num: u32 = parts[1].parse().unwrap();
-                let msg = messages.iter().find(|(n, _, _)| *n == msg_num).unwrap();
-                stream.write_all(&msg.2).await.unwrap();
-                if !msg.2.ends_with(b"\r\n") {
-                    stream.write_all(b"\r\n").await.unwrap();
-                }
-                stream.write_all(b".\r\n").await.unwrap();
-            } else if cmd.starts_with("DELE") {
-                let stream = reader.get_mut();
-                stream.write_all(b"+OK\r\n").await.unwrap();
-            } else if cmd == "QUIT" {
-                let stream = reader.get_mut();
-                stream.write_all(b"+OK\r\n").await.unwrap();
-                break;
-            } else {
-                let stream = reader.get_mut();
-                stream.write_all(b"-ERR\r\n").await.unwrap();
-            }
-            reader.get_mut().flush().await.unwrap();
         }
     });
 
-    (addr.to_string(), commands)
+    (addr.to_string(), commands, max_concurrent_retr)
 }
 
 #[tokio::test]
@@ -136,6 +170,7 @@ async fn pop3_to_gmail_success_path() {
             db_path: db_path.clone(),
             max_messages_per_run: None,
             polling_interval_seconds: None,
+            worker_count: 4,
         },
         pop3: ResolvedPop3Config {
             delete_after_success: true,
@@ -161,7 +196,7 @@ async fn pop3_to_gmail_success_path() {
         &gmail,
         &label_id,
         label_name,
-        &account.id,
+        account,
         &cfg,
     )
         .await
@@ -231,6 +266,7 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
             db_path: db_path.clone(),
             max_messages_per_run: None,
             polling_interval_seconds: None,
+            worker_count: 4,
         },
         pop3: ResolvedPop3Config {
             delete_after_success: true,
@@ -256,7 +292,7 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
         &gmail,
         &label_id,
         label_name,
-        &account.id,
+        account,
         &cfg,
     )
     .await;
@@ -324,6 +360,7 @@ async fn restart_skips_same_uidl() {
             db_path: db_path.clone(),
             max_messages_per_run: None,
             polling_interval_seconds: None,
+            worker_count: 4,
         },
         pop3: ResolvedPop3Config {
             delete_after_success: true,
@@ -351,7 +388,7 @@ async fn restart_skips_same_uidl() {
         &gmail,
         &label_id,
         label_name,
-        &account.id,
+        &account,
         &cfg,
     )
         .await
@@ -370,7 +407,7 @@ async fn restart_skips_same_uidl() {
         &gmail,
         &label_id,
         label_name,
-        &account2.id,
+        &account2,
         &cfg,
     )
         .await
@@ -437,6 +474,7 @@ async fn same_sha_different_uidl_skips_import() {
             db_path: db_path.clone(),
             max_messages_per_run: None,
             polling_interval_seconds: None,
+            worker_count: 4,
         },
         pop3: ResolvedPop3Config {
             delete_after_success: true,
@@ -464,7 +502,7 @@ async fn same_sha_different_uidl_skips_import() {
         &gmail,
         &label_id,
         label_name,
-        &account.id,
+        &account,
         &cfg,
     )
         .await
@@ -483,7 +521,7 @@ async fn same_sha_different_uidl_skips_import() {
         &gmail,
         &label_id,
         label_name,
-        &account2.id,
+        &account2,
         &cfg,
     )
         .await
@@ -499,4 +537,105 @@ async fn same_sha_different_uidl_skips_import() {
         .filter(|req| req.url.path() == "/gmail/v1/users/me/messages/import")
         .count();
     assert_eq!(import_calls, 1);
+}
+
+#[tokio::test]
+async fn process_account_retrieves_messages_in_parallel() {
+    let mock = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "labels": []
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "label1",
+            "name": "Imported/Free/acc1"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/import"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "msg1"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/msg1/modify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&mock)
+        .await;
+
+    let raw = b"From: a@example.com\r\nTo: b@example.com\r\n\r\nHello".to_vec();
+    let messages = vec![
+        (1, "uidl1".into(), raw.clone()),
+        (2, "uidl2".into(), raw.clone()),
+        (3, "uidl3".into(), raw.clone()),
+        (4, "uidl4".into(), raw),
+    ];
+    let (addr, _commands, max_concurrent_retr) =
+        start_fake_pop3_with_options(messages, Duration::from_millis(100)).await;
+
+    let temp = tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let state = StateStore::new(&db_path).await.unwrap();
+    state.init().await.unwrap();
+
+    let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
+
+    let cfg = ResolvedConfig {
+        gmail: GmailConfig {
+            label_name: "Imported/Free".into(),
+            oauth_client_secret_path: PathBuf::from("secrets/client_secret.json"),
+            oauth_token_cache_path: PathBuf::from("secrets/token.json"),
+            base_url: Some(format!("{}/gmail/v1", mock.uri())),
+        },
+        service: ServiceConfig {
+            db_path: db_path.clone(),
+            max_messages_per_run: None,
+            polling_interval_seconds: None,
+            worker_count: 4,
+        },
+        pop3: ResolvedPop3Config {
+            delete_after_success: true,
+            accounts: vec![ResolvedPop3Account {
+                id: "acc1".into(),
+                host: "127.0.0.1".into(),
+                port: addr.split(':').next_back().unwrap().parse().unwrap(),
+                username: "user".into(),
+                password: SecretString::new("pass".to_string().into_boxed_str()),
+            }],
+            use_tls: false,
+            insecure_tls: false,
+        },
+    };
+
+    let account = cfg.pop3.accounts[0].clone();
+    let mut session = Pop3Session::connect(&account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
+        .await
+        .unwrap();
+    process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        &account,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    session.quit().await.unwrap();
+
+    assert!(max_concurrent_retr.load(Ordering::SeqCst) >= 2);
 }
