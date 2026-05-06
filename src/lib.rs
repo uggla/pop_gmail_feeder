@@ -21,7 +21,6 @@ enum MessageOutcome {
     Imported,
     SkippedDoneUidl,
     SkippedDuplicateSha,
-    RetrFailed,
 }
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
@@ -91,7 +90,7 @@ pub async fn process_account(
         uidl_count,
         worker_count,
         max_messages_per_run = max_messages,
-        "process_account_start"
+        "account_scan_started"
     );
 
     loop {
@@ -106,16 +105,47 @@ pub async fn process_account(
                 break;
             };
 
+            let span = info_span!(
+                "pop3_fetch",
+                account_id = %account.id,
+                uidl = %msg.uidl,
+                msg_num = msg.msg_num,
+                sha256_prefix = tracing::field::Empty,
+                gmail_msg_id = tracing::field::Empty
+            );
+
+            if state.is_done_by_uidl(&account.id, &msg.uidl).await? {
+                async {
+                    info!("message_skipped_uidl_already_done");
+                }
+                .instrument(span)
+                .await;
+                skipped_done_uidl += 1;
+                continue;
+            }
+
+            let raw = match session.retr(msg.msg_num).await {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    async {
+                        warn!(error = %err, "message_retr_failed");
+                    }
+                    .instrument(span)
+                    .await;
+                    retr_failed += 1;
+                    continue;
+                }
+            };
+
             join_set.spawn(process_message(
-                account.clone(),
+                account.id.clone(),
                 msg,
+                raw,
                 state.clone(),
                 gmail.clone(),
                 label_id.to_string(),
                 label_name.to_string(),
                 config.pop3.delete_after_success,
-                config.pop3.use_tls,
-                config.pop3.insecure_tls,
             ));
         }
 
@@ -128,7 +158,6 @@ pub async fn process_account(
             MessageOutcome::Imported => processed += 1,
             MessageOutcome::SkippedDoneUidl => skipped_done_uidl += 1,
             MessageOutcome::SkippedDuplicateSha => skipped_duplicate_sha += 1,
-            MessageOutcome::RetrFailed => retr_failed += 1,
         }
         if let Some(msg_num) = result.delete_msg_num {
             delete_msg_nums.push(msg_num);
@@ -151,7 +180,7 @@ pub async fn process_account(
         retr_failed_count = retr_failed,
         deleted_count,
         elapsed_secs = start.elapsed().as_secs_f64(),
-        "process_account_summary"
+        "account_scan_completed"
     );
     Ok(())
 }
@@ -169,19 +198,17 @@ async fn join_processed_result(join_set: &mut JoinSet<Result<ProcessResult>>) ->
 }
 
 async fn process_message(
-    account: crate::config::ResolvedPop3Account,
+    account_id: String,
     msg: crate::pop3::Pop3Message,
+    raw: Vec<u8>,
     state: StateStore,
     gmail: GmailClient,
     label_id: String,
     label_name: String,
     delete_after_success: bool,
-    use_tls: bool,
-    insecure_tls: bool,
 ) -> Result<ProcessResult> {
-    let account_id = account.id.clone();
     let span = info_span!(
-        "message",
+        "message_process",
         account_id = %account_id,
         uidl = %msg.uidl,
         msg_num = msg.msg_num,
@@ -190,69 +217,40 @@ async fn process_message(
     );
 
     async move {
-        if state.is_done_by_uidl(&account_id, &msg.uidl).await? {
-            info!("skip uidl already done");
-            return Ok(ProcessResult {
-                outcome: MessageOutcome::SkippedDoneUidl,
-                delete_msg_num: None,
-            });
-        }
+        let sha256 = hash::sha256_hex(&raw);
+        record_sha256_prefix(&sha256);
 
-        let mut session = Pop3Session::connect(&account, use_tls, insecure_tls).await?;
-        let result: Result<ProcessResult> = async {
-            let raw = match session.retr(msg.msg_num).await {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    warn!(error = %err, "retr failed");
-                    return Ok(ProcessResult {
-                        outcome: MessageOutcome::RetrFailed,
-                        delete_msg_num: None,
-                    });
-                }
-            };
-
-            let sha256 = hash::sha256_hex(&raw);
-            record_sha256_prefix(&sha256);
-
-            match state.claim_pending(&account_id, &msg.uidl, &sha256).await? {
-                PendingClaim::AlreadyDoneByUidl => {
-                    info!("skip uidl already done");
-                    return Ok(ProcessResult {
-                        outcome: MessageOutcome::SkippedDoneUidl,
-                        delete_msg_num: None,
-                    });
-                }
-                PendingClaim::DuplicateSha => {
-                    info!("skip duplicate sha");
-                    return Ok(ProcessResult {
-                        outcome: MessageOutcome::SkippedDuplicateSha,
-                        delete_msg_num: None,
-                    });
-                }
-                PendingClaim::Claimed => {}
+        match state.claim_pending(&account_id, &msg.uidl, &sha256).await? {
+            PendingClaim::AlreadyDoneByUidl => {
+                info!("message_skipped_uidl_already_done");
+                return Ok(ProcessResult {
+                    outcome: MessageOutcome::SkippedDoneUidl,
+                    delete_msg_num: None,
+                });
             }
-
-            let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
-            record_gmail_msg_id(&gmail_msg_id);
-
-            apply_label(&gmail, &gmail_msg_id, &label_id, &label_name).await?;
-
-            state
-                .mark_done(&account_id, &msg.uidl, &sha256, &gmail_msg_id)
-                .await?;
-
-            Ok(ProcessResult {
-                outcome: MessageOutcome::Imported,
-                delete_msg_num: delete_after_success.then_some(msg.msg_num),
-            })
-        }
-        .await;
-
-        if let Err(err) = session.quit().await {
-            warn!(error = %err, "pop3 quit failed");
+            PendingClaim::DuplicateSha => {
+                info!("message_skipped_duplicate_sha");
+                return Ok(ProcessResult {
+                    outcome: MessageOutcome::SkippedDuplicateSha,
+                    delete_msg_num: None,
+                });
+            }
+            PendingClaim::Claimed => {}
         }
 
-        result
+        let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
+        record_gmail_msg_id(&gmail_msg_id);
+
+        apply_label(&gmail, &gmail_msg_id, &label_id, &label_name).await?;
+
+        state
+            .mark_done(&account_id, &msg.uidl, &sha256, &gmail_msg_id)
+            .await?;
+
+        Ok(ProcessResult {
+            outcome: MessageOutcome::Imported,
+            delete_msg_num: delete_after_success.then_some(msg.msg_num),
+        })
     }
     .instrument(span)
     .await
@@ -268,26 +266,26 @@ async fn apply_label(
         .add_label(gmail_msg_id, label_id)
         .await
         .context("gmail label")?;
-    info!(label = %label_name, "applied");
+    info!(label = %label_name, "gmail_label_applied");
     Ok(())
 }
 
 async fn dele(session: &mut Pop3Session, msg_num: u32) {
     if let Err(err) = session.dele(msg_num).await {
-        error!(error = %err, "dele failed");
+        error!(error = %err, "pop3_delete_failed");
     } else {
-        info!(msg_num = msg_num, "deleted");
+        info!(msg_num = msg_num, "pop3_message_deleted");
     }
 }
 
 fn record_sha256_prefix(sha256: &str) -> String {
     let prefix = sha256[..12.min(sha256.len())].to_string();
     tracing::Span::current().record("sha256_prefix", prefix.as_str());
-    info!(sha256_prefix = %prefix);
+    info!(sha256_prefix = %prefix, "message_hashed");
     prefix
 }
 
 fn record_gmail_msg_id(gmail_msg_id: &str) {
     tracing::Span::current().record("gmail_msg_id", gmail_msg_id);
-    info!(gmail_msg_id = %gmail_msg_id);
+    info!(gmail_msg_id = %gmail_msg_id, "gmail_message_imported");
 }

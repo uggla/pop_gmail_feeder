@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::time::{sleep, Duration};
+use tokio::time::{sleep, Duration, Instant};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -540,7 +540,7 @@ async fn same_sha_different_uidl_skips_import() {
 }
 
 #[tokio::test]
-async fn process_account_retrieves_messages_in_parallel() {
+async fn process_account_processes_gmail_work_in_parallel() {
     let mock = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -562,15 +562,23 @@ async fn process_account_retrieves_messages_in_parallel() {
 
     Mock::given(method("POST"))
         .and(path("/gmail/v1/users/me/messages/import"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "id": "msg1"
-        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(serde_json::json!({
+                    "id": "msg1"
+                })),
+        )
         .mount(&mock)
         .await;
 
     Mock::given(method("POST"))
         .and(path("/gmail/v1/users/me/messages/msg1/modify"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(150))
+                .set_body_json(serde_json::json!({})),
+        )
         .mount(&mock)
         .await;
 
@@ -582,7 +590,7 @@ async fn process_account_retrieves_messages_in_parallel() {
         (4, "uidl4".into(), raw),
     ];
     let (addr, _commands, max_concurrent_retr) =
-        start_fake_pop3_with_options(messages, Duration::from_millis(100)).await;
+        start_fake_pop3_with_options(messages, Duration::ZERO).await;
 
     let temp = tempdir().unwrap();
     let db_path = temp.path().join("state.db");
@@ -624,6 +632,7 @@ async fn process_account_retrieves_messages_in_parallel() {
     let mut session = Pop3Session::connect(&account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
         .await
         .unwrap();
+    let start = Instant::now();
     process_account(
         &mut session,
         &state,
@@ -637,5 +646,6 @@ async fn process_account_retrieves_messages_in_parallel() {
     .unwrap();
     session.quit().await.unwrap();
 
-    assert!(max_concurrent_retr.load(Ordering::SeqCst) >= 2);
+    assert!(max_concurrent_retr.load(Ordering::SeqCst) <= 1);
+    assert!(start.elapsed() < Duration::from_millis(900));
 }
