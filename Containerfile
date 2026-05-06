@@ -1,5 +1,6 @@
 # syntax=docker/dockerfile:1
-FROM docker.io/rust:1.93-slim-trixie AS build
+ARG RUST_VERSION=1.94.1
+FROM docker.io/rust:${RUST_VERSION}-slim-trixie AS build
 
 WORKDIR /app
 
