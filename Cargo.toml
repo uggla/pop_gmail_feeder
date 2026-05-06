@@ -2,6 +2,7 @@
 name = "free-pop3-to-gmail"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.94.1"
 
 [dependencies]
 tokio = { version = "1.49.0", features = [
