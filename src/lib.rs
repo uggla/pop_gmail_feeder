@@ -12,6 +12,11 @@ use anyhow::{Context, Result};
 use tokio::task::JoinSet;
 use tracing::{error, info, info_span, instrument, warn, Instrument};
 
+struct ProcessResult {
+    imported: bool,
+    delete_msg_num: Option<u32>,
+}
+
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
     let state = StateStore::new(&config.service.db_path).await?;
     state.init().await?;
@@ -67,8 +72,9 @@ pub async fn process_account(
     let max_messages = config.service.max_messages_per_run;
     let worker_count = config.service.worker_count;
     let mut processed = 0u32;
-    let mut join_set = JoinSet::new();
+    let mut join_set = JoinSet::<Result<ProcessResult>>::new();
     let mut iter = list.into_iter();
+    let mut delete_msg_nums = Vec::new();
 
     loop {
         while join_set.len() < worker_count {
@@ -99,8 +105,18 @@ pub async fn process_account(
             break;
         }
 
-        if join_processed_result(&mut join_set).await? {
+        let result = join_processed_result(&mut join_set).await?;
+        if result.imported {
             processed += 1;
+        }
+        if let Some(msg_num) = result.delete_msg_num {
+            delete_msg_nums.push(msg_num);
+        }
+    }
+
+    if config.pop3.delete_after_success {
+        for msg_num in delete_msg_nums {
+            dele(session, msg_num).await;
         }
     }
 
@@ -108,12 +124,15 @@ pub async fn process_account(
     Ok(())
 }
 
-async fn join_processed_result(join_set: &mut JoinSet<Result<bool>>) -> Result<bool> {
+async fn join_processed_result(join_set: &mut JoinSet<Result<ProcessResult>>) -> Result<ProcessResult> {
     match join_set.join_next().await {
-        Some(Ok(Ok(processed))) => Ok(processed),
+        Some(Ok(Ok(result))) => Ok(result),
         Some(Ok(Err(err))) => Err(err),
         Some(Err(err)) => Err(err.into()),
-        None => Ok(false),
+        None => Ok(ProcessResult {
+            imported: false,
+            delete_msg_num: None,
+        }),
     }
 }
 
@@ -127,7 +146,7 @@ async fn process_message(
     delete_after_success: bool,
     use_tls: bool,
     insecure_tls: bool,
-) -> Result<bool> {
+) -> Result<ProcessResult> {
     let account_id = account.id.clone();
     let span = info_span!(
         "message",
@@ -140,16 +159,22 @@ async fn process_message(
 
     async move {
         if state.is_done_by_uidl(&account_id, &msg.uidl).await? {
-            return Ok(false);
+            return Ok(ProcessResult {
+                imported: false,
+                delete_msg_num: None,
+            });
         }
 
         let mut session = Pop3Session::connect(&account, use_tls, insecure_tls).await?;
-        let result: Result<bool> = async {
+        let result: Result<ProcessResult> = async {
             let raw = match session.retr(msg.msg_num).await {
                 Ok(bytes) => bytes,
                 Err(err) => {
                     warn!(error = %err, "retr failed");
-                    return Ok(false);
+                    return Ok(ProcessResult {
+                        imported: false,
+                        delete_msg_num: None,
+                    });
                 }
             };
 
@@ -158,7 +183,10 @@ async fn process_message(
 
             match state.claim_pending(&account_id, &msg.uidl, &sha256).await? {
                 PendingClaim::AlreadyDoneByUidl | PendingClaim::DuplicateSha => {
-                    return Ok(false);
+                    return Ok(ProcessResult {
+                        imported: false,
+                        delete_msg_num: None,
+                    });
                 }
                 PendingClaim::Claimed => {}
             }
@@ -172,11 +200,10 @@ async fn process_message(
                 .mark_done(&account_id, &msg.uidl, &sha256, &gmail_msg_id)
                 .await?;
 
-            if delete_after_success {
-                dele(&mut session, msg.msg_num).await;
-            }
-
-            Ok(true)
+            Ok(ProcessResult {
+                imported: true,
+                delete_msg_num: delete_after_success.then_some(msg.msg_num),
+            })
         }
         .await;
 
