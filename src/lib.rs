@@ -13,8 +13,15 @@ use tokio::task::JoinSet;
 use tracing::{error, info, info_span, instrument, warn, Instrument};
 
 struct ProcessResult {
-    imported: bool,
+    outcome: MessageOutcome,
     delete_msg_num: Option<u32>,
+}
+
+enum MessageOutcome {
+    Imported,
+    SkippedDoneUidl,
+    SkippedDuplicateSha,
+    RetrFailed,
 }
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
@@ -69,12 +76,23 @@ pub async fn process_account(
 ) -> Result<()> {
     let start = std::time::Instant::now();
     let list = session.uidl().await?;
+    let uidl_count = list.len();
     let max_messages = config.service.max_messages_per_run;
     let worker_count = config.service.worker_count;
     let mut processed = 0u32;
+    let mut skipped_done_uidl = 0u32;
+    let mut skipped_duplicate_sha = 0u32;
+    let mut retr_failed = 0u32;
     let mut join_set = JoinSet::<Result<ProcessResult>>::new();
     let mut iter = list.into_iter();
     let mut delete_msg_nums = Vec::new();
+
+    info!(
+        uidl_count,
+        worker_count,
+        max_messages_per_run = max_messages,
+        "process_account_start"
+    );
 
     loop {
         while join_set.len() < worker_count {
@@ -106,13 +124,18 @@ pub async fn process_account(
         }
 
         let result = join_processed_result(&mut join_set).await?;
-        if result.imported {
-            processed += 1;
+        match result.outcome {
+            MessageOutcome::Imported => processed += 1,
+            MessageOutcome::SkippedDoneUidl => skipped_done_uidl += 1,
+            MessageOutcome::SkippedDuplicateSha => skipped_duplicate_sha += 1,
+            MessageOutcome::RetrFailed => retr_failed += 1,
         }
         if let Some(msg_num) = result.delete_msg_num {
             delete_msg_nums.push(msg_num);
         }
     }
+
+    let deleted_count = delete_msg_nums.len();
 
     if config.pop3.delete_after_success {
         for msg_num in delete_msg_nums {
@@ -120,7 +143,16 @@ pub async fn process_account(
         }
     }
 
-    info!(elapsed_secs = start.elapsed().as_secs_f64(), "process_account_done");
+    info!(
+        uidl_count,
+        imported_count = processed,
+        skipped_done_uidl,
+        skipped_duplicate_sha,
+        retr_failed_count = retr_failed,
+        deleted_count,
+        elapsed_secs = start.elapsed().as_secs_f64(),
+        "process_account_summary"
+    );
     Ok(())
 }
 
@@ -130,7 +162,7 @@ async fn join_processed_result(join_set: &mut JoinSet<Result<ProcessResult>>) ->
         Some(Ok(Err(err))) => Err(err),
         Some(Err(err)) => Err(err.into()),
         None => Ok(ProcessResult {
-            imported: false,
+            outcome: MessageOutcome::SkippedDoneUidl,
             delete_msg_num: None,
         }),
     }
@@ -159,8 +191,9 @@ async fn process_message(
 
     async move {
         if state.is_done_by_uidl(&account_id, &msg.uidl).await? {
+            info!("skip uidl already done");
             return Ok(ProcessResult {
-                imported: false,
+                outcome: MessageOutcome::SkippedDoneUidl,
                 delete_msg_num: None,
             });
         }
@@ -172,7 +205,7 @@ async fn process_message(
                 Err(err) => {
                     warn!(error = %err, "retr failed");
                     return Ok(ProcessResult {
-                        imported: false,
+                        outcome: MessageOutcome::RetrFailed,
                         delete_msg_num: None,
                     });
                 }
@@ -182,9 +215,17 @@ async fn process_message(
             record_sha256_prefix(&sha256);
 
             match state.claim_pending(&account_id, &msg.uidl, &sha256).await? {
-                PendingClaim::AlreadyDoneByUidl | PendingClaim::DuplicateSha => {
+                PendingClaim::AlreadyDoneByUidl => {
+                    info!("skip uidl already done");
                     return Ok(ProcessResult {
-                        imported: false,
+                        outcome: MessageOutcome::SkippedDoneUidl,
+                        delete_msg_num: None,
+                    });
+                }
+                PendingClaim::DuplicateSha => {
+                    info!("skip duplicate sha");
+                    return Ok(ProcessResult {
+                        outcome: MessageOutcome::SkippedDuplicateSha,
                         delete_msg_num: None,
                     });
                 }
@@ -201,7 +242,7 @@ async fn process_message(
                 .await?;
 
             Ok(ProcessResult {
-                imported: true,
+                outcome: MessageOutcome::Imported,
                 delete_msg_num: delete_after_success.then_some(msg.msg_num),
             })
         }
