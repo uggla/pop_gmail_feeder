@@ -5,42 +5,42 @@ edition = "2024"
 rust-version = "1.94.1"
 
 [dependencies]
-tokio = { version = "1.49.0", features = [
+tokio = { version = "1.52.2", features = [
   "rt-multi-thread",
   "macros",
   "time",
   "net",
   "io-util",
 ] }
-reqwest = { version = "0.13.2", default-features = false, features = [
+reqwest = { version = "0.13.3", default-features = false, features = [
   "json",
   "query",
   "rustls",
 ] }
 yup-oauth2 = { version = "12.1.2", features = ["hyper-rustls", "ring"] }
-config = "0.15.19"
+config = "0.15.22"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 secrecy = "0.10.3"
 dotenvy = "0.15.7"
 tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.22", features = [
+tracing-subscriber = { version = "0.3.23", features = [
   "env-filter",
   "fmt",
   "time",
 ] }
 tracing-tree = { version = "0.4.1", features = ["time"] }
-tracing-appender = "0.2.4"
-sha2 = "0.10.9"
+tracing-appender = "0.2.5"
+sha2 = "0.11.0"
 hex = "0.4.3"
 base64 = "0.22.1"
 thiserror = "2.0.18"
 sqlx = { version = "0.8.6", features = ["runtime-tokio", "sqlite", "macros"] }
-anyhow = "1.0.101"
+anyhow = "1.0.102"
 tokio-native-tls = "0.3.1"
-native-tls = "0.2.14"
+native-tls = "0.2.18"
 async-trait = "0.1.89"
 
 [dev-dependencies]
 wiremock = "0.6.5"
-tempfile = "3.24.0"
+tempfile = "3.27.0"
