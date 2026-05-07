@@ -41,6 +41,8 @@ impl StateStore {
               sha256     TEXT NOT NULL,
               status     TEXT NOT NULL,
               gmail_msg_id TEXT,
+              last_error TEXT,
+              last_failed_at INTEGER,
               created_at INTEGER NOT NULL,
               updated_at INTEGER NOT NULL,
               PRIMARY KEY(account_id, uidl),
@@ -50,6 +52,14 @@ impl StateStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query("ALTER TABLE processed ADD COLUMN last_error TEXT")
+            .execute(&self.pool)
+            .await
+            .ok();
+        sqlx::query("ALTER TABLE processed ADD COLUMN last_failed_at INTEGER")
+            .execute(&self.pool)
+            .await
+            .ok();
         Ok(())
     }
 
@@ -170,6 +180,8 @@ impl StateStore {
             DO UPDATE SET sha256 = excluded.sha256,
                           status = 'done',
                           gmail_msg_id = excluded.gmail_msg_id,
+                          last_error = NULL,
+                          last_failed_at = NULL,
                           updated_at = excluded.updated_at
             "#,
         )
@@ -177,6 +189,41 @@ impl StateStore {
         .bind(uidl)
         .bind(sha256)
         .bind(gmail_msg_id)
+        .bind(now)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_failed(
+        &self,
+        account_id: &str,
+        uidl: &str,
+        sha256: &str,
+        error_message: &str,
+    ) -> Result<()> {
+        let now = now_ts();
+        sqlx::query(
+            r#"
+            INSERT INTO processed (
+                account_id, uidl, sha256, status, gmail_msg_id, last_error, last_failed_at, created_at, updated_at
+            )
+            VALUES (?, ?, ?, 'failed', NULL, ?, ?, ?, ?)
+            ON CONFLICT(account_id, uidl)
+            DO UPDATE SET sha256 = excluded.sha256,
+                          status = 'failed',
+                          gmail_msg_id = NULL,
+                          last_error = excluded.last_error,
+                          last_failed_at = excluded.last_failed_at,
+                          updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(account_id)
+        .bind(uidl)
+        .bind(sha256)
+        .bind(error_message)
+        .bind(now)
         .bind(now)
         .bind(now)
         .execute(&self.pool)

@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use free_pop3_to_gmail::config::{GmailConfig, ResolvedConfig, ResolvedPop3Account, ResolvedPop3Config, ServiceConfig};
 use free_pop3_to_gmail::gmail::GmailClient;
 use free_pop3_to_gmail::pop3::Pop3Session;
@@ -11,13 +13,21 @@ use tempfile::tempdir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::time::{sleep, Duration, Instant};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 async fn start_fake_pop3(messages: Vec<(u32, String, Vec<u8>)>) -> (String, Arc<Mutex<Vec<String>>>) {
     let (addr, commands, _) =
         start_fake_pop3_with_options(messages, Duration::ZERO).await;
     (addr, commands)
+}
+
+fn failed_dir_for(db_path: &std::path::Path) -> PathBuf {
+    db_path
+        .parent()
+        .unwrap()
+        .join("logs")
+        .join("failed")
 }
 
 async fn start_fake_pop3_with_options(
@@ -148,7 +158,7 @@ async fn pop3_to_gmail_success_path() {
         .await;
 
     let raw = b"From: a@example.com\r\nTo: b@example.com\r\n\r\nHello".to_vec();
-    let (addr, commands) = start_fake_pop3(vec![(1, "uidl1".into(), raw)]).await;
+    let (addr, commands) = start_fake_pop3(vec![(1, "uidl1".into(), raw.clone())]).await;
 
     let temp = tempdir().unwrap();
     let db_path = temp.path().join("state.db");
@@ -244,7 +254,7 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
         .await;
 
     let raw = b"From: a@example.com\r\nTo: b@example.com\r\n\r\nHello".to_vec();
-    let (addr, commands) = start_fake_pop3(vec![(1, "uidl1".into(), raw)]).await;
+    let (addr, commands) = start_fake_pop3(vec![(1, "uidl1".into(), raw.clone())]).await;
 
     let temp = tempdir().unwrap();
     let db_path = temp.path().join("state.db");
@@ -296,12 +306,302 @@ async fn pop3_label_failure_keeps_pending_and_no_dele() {
         &cfg,
     )
     .await;
-    assert!(result.is_err());
+    assert!(result.is_ok());
     session.quit().await.unwrap();
 
     let cmds = commands.lock().unwrap().clone();
     assert!(!cmds.iter().any(|c| c.starts_with("DELE")));
     assert!(!state.is_done_by_uidl("acc1", "uidl1").await.unwrap());
+    let failed_dir = failed_dir_for(&db_path);
+    let failed_files: Vec<_> = std::fs::read_dir(&failed_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(failed_files.len(), 1);
+    let archived = std::fs::read(&failed_files[0]).unwrap();
+    assert!(archived.starts_with(&raw));
+}
+
+#[tokio::test]
+async fn message_failure_does_not_stop_other_messages() {
+    let mock = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "labels": []
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "label1",
+            "name": "Imported/Free/acc1"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/msg-ok/modify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&mock)
+        .await;
+
+    let raw_fail = b"Subject: FAIL\r\n\r\nfirst".to_vec();
+    let raw_ok = b"Subject: OK\r\n\r\nsecond".to_vec();
+    let raw_fail_b64 = URL_SAFE_NO_PAD.encode(&raw_fail);
+    let raw_ok_b64 = URL_SAFE_NO_PAD.encode(&raw_ok);
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/import"))
+        .and(body_string_contains(&raw_fail_b64))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/import"))
+        .and(body_string_contains(&raw_ok_b64))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "msg-ok"
+        })))
+        .mount(&mock)
+        .await;
+
+    let (addr, commands) = start_fake_pop3(vec![
+        (1, "uidl1".into(), raw_fail.clone()),
+        (2, "uidl2".into(), raw_ok.clone()),
+    ])
+    .await;
+
+    let temp = tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let state = StateStore::new(&db_path).await.unwrap();
+    state.init().await.unwrap();
+
+    let gmail = GmailClient::new_with_token(format!("{}/gmail/v1", mock.uri()), "token".into());
+    let label_name = "Imported/Free/acc1";
+    let label_id = gmail.ensure_label(label_name).await.unwrap();
+
+    let cfg = ResolvedConfig {
+        gmail: GmailConfig {
+            label_name: "Imported/Free".into(),
+            oauth_client_secret_path: PathBuf::from("secrets/client_secret.json"),
+            oauth_token_cache_path: PathBuf::from("secrets/token.json"),
+            base_url: Some(format!("{}/gmail/v1", mock.uri())),
+        },
+        service: ServiceConfig {
+            db_path: db_path.clone(),
+            max_messages_per_run: None,
+            polling_interval_seconds: None,
+            worker_count: 1,
+        },
+        pop3: ResolvedPop3Config {
+            delete_after_success: true,
+            accounts: vec![ResolvedPop3Account {
+                id: "acc1".into(),
+                host: "127.0.0.1".into(),
+                port: addr.split(':').next_back().unwrap().parse().unwrap(),
+                username: "user".into(),
+                password: SecretString::new("pass".to_string().into_boxed_str()),
+            }],
+            use_tls: false,
+            insecure_tls: false,
+        },
+    };
+
+    let account = &cfg.pop3.accounts[0];
+    let mut session = Pop3Session::connect(account, cfg.pop3.use_tls, cfg.pop3.insecure_tls)
+        .await
+        .unwrap();
+    process_account(
+        &mut session,
+        &state,
+        &gmail,
+        &label_id,
+        label_name,
+        account,
+        &cfg,
+    )
+    .await
+    .unwrap();
+    session.quit().await.unwrap();
+
+    let cmds = commands.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c == "DELE 2"));
+    assert!(!cmds.iter().any(|c| c == "DELE 1"));
+    assert!(!state.is_done_by_uidl("acc1", "uidl1").await.unwrap());
+    assert!(state.is_done_by_uidl("acc1", "uidl2").await.unwrap());
+    let failed_files: Vec<_> = std::fs::read_dir(failed_dir_for(&db_path))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(failed_files.len(), 1);
+    let archived = std::fs::read(&failed_files[0]).unwrap();
+    assert!(archived.starts_with(&raw_fail));
+}
+
+#[tokio::test]
+async fn failed_message_is_retried_on_next_run() {
+    let raw = b"From: a@example.com\r\nSubject: retry\r\n\r\nHello".to_vec();
+    let (addr, commands) = start_fake_pop3(vec![(1, "uidl1".into(), raw.clone())]).await;
+
+    let temp = tempdir().unwrap();
+    let db_path = temp.path().join("state.db");
+    let state = StateStore::new(&db_path).await.unwrap();
+    state.init().await.unwrap();
+
+    let failing_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "labels": []
+        })))
+        .mount(&failing_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "label1",
+            "name": "Imported/Free/acc1"
+        })))
+        .mount(&failing_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/import"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&failing_mock)
+        .await;
+
+    let gmail_fail = GmailClient::new_with_token(
+        format!("{}/gmail/v1", failing_mock.uri()),
+        "token".into(),
+    );
+    let label_name = "Imported/Free/acc1";
+    let label_id_fail = gmail_fail.ensure_label(label_name).await.unwrap();
+
+    let cfg_fail = ResolvedConfig {
+        gmail: GmailConfig {
+            label_name: "Imported/Free".into(),
+            oauth_client_secret_path: PathBuf::from("secrets/client_secret.json"),
+            oauth_token_cache_path: PathBuf::from("secrets/token.json"),
+            base_url: Some(format!("{}/gmail/v1", failing_mock.uri())),
+        },
+        service: ServiceConfig {
+            db_path: db_path.clone(),
+            max_messages_per_run: None,
+            polling_interval_seconds: None,
+            worker_count: 4,
+        },
+        pop3: ResolvedPop3Config {
+            delete_after_success: true,
+            accounts: vec![ResolvedPop3Account {
+                id: "acc1".into(),
+                host: "127.0.0.1".into(),
+                port: addr.split(':').next_back().unwrap().parse().unwrap(),
+                username: "user".into(),
+                password: SecretString::new("pass".to_string().into_boxed_str()),
+            }],
+            use_tls: false,
+            insecure_tls: false,
+        },
+    };
+
+    let account = &cfg_fail.pop3.accounts[0];
+    let mut first_session =
+        Pop3Session::connect(account, cfg_fail.pop3.use_tls, cfg_fail.pop3.insecure_tls)
+            .await
+            .unwrap();
+    process_account(
+        &mut first_session,
+        &state,
+        &gmail_fail,
+        &label_id_fail,
+        label_name,
+        account,
+        &cfg_fail,
+    )
+    .await
+    .unwrap();
+    first_session.quit().await.unwrap();
+    assert!(!state.is_done_by_uidl("acc1", "uidl1").await.unwrap());
+
+    let success_mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "labels": []
+        })))
+        .mount(&success_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/labels"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "label1",
+            "name": "Imported/Free/acc1"
+        })))
+        .mount(&success_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/import"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "id": "msg1"
+        })))
+        .mount(&success_mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/gmail/v1/users/me/messages/msg1/modify"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+        .mount(&success_mock)
+        .await;
+
+    let gmail_success = GmailClient::new_with_token(
+        format!("{}/gmail/v1", success_mock.uri()),
+        "token".into(),
+    );
+    let label_id_success = gmail_success.ensure_label(label_name).await.unwrap();
+
+    let cfg_success = ResolvedConfig {
+        gmail: GmailConfig {
+            label_name: "Imported/Free".into(),
+            oauth_client_secret_path: PathBuf::from("secrets/client_secret.json"),
+            oauth_token_cache_path: PathBuf::from("secrets/token.json"),
+            base_url: Some(format!("{}/gmail/v1", success_mock.uri())),
+        },
+        service: ServiceConfig {
+            db_path: db_path.clone(),
+            max_messages_per_run: None,
+            polling_interval_seconds: None,
+            worker_count: 4,
+        },
+        pop3: cfg_fail.pop3.clone(),
+    };
+
+    let mut second_session = Pop3Session::connect(
+        account,
+        cfg_success.pop3.use_tls,
+        cfg_success.pop3.insecure_tls,
+    )
+    .await
+    .unwrap();
+    process_account(
+        &mut second_session,
+        &state,
+        &gmail_success,
+        &label_id_success,
+        label_name,
+        account,
+        &cfg_success,
+    )
+    .await
+    .unwrap();
+    second_session.quit().await.unwrap();
+
+    let cmds = commands.lock().unwrap().clone();
+    assert!(cmds.iter().any(|c| c == "DELE 1"));
+    assert!(state.is_done_by_uidl("acc1", "uidl1").await.unwrap());
 }
 
 #[tokio::test]

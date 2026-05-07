@@ -9,6 +9,7 @@ use crate::gmail::GmailClient;
 use crate::pop3::Pop3Session;
 use crate::state::{PendingClaim, StateStore};
 use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
 use tokio::task::JoinSet;
 use tracing::{error, info, info_span, instrument, warn, Instrument};
 
@@ -21,6 +22,7 @@ enum MessageOutcome {
     Imported,
     SkippedDoneUidl,
     SkippedDuplicateSha,
+    Failed,
 }
 
 pub async fn run_once(config: &ResolvedConfig) -> Result<()> {
@@ -81,10 +83,12 @@ pub async fn process_account(
     let mut processed = 0u32;
     let mut skipped_done_uidl = 0u32;
     let mut skipped_duplicate_sha = 0u32;
+    let mut failed = 0u32;
     let mut retr_failed = 0u32;
     let mut join_set = JoinSet::<Result<ProcessResult>>::new();
     let mut iter = list.into_iter();
     let mut delete_msg_nums = Vec::new();
+    let failed_dir = failed_messages_dir(&config.service.db_path);
 
     info!(
         uidl_count,
@@ -145,6 +149,7 @@ pub async fn process_account(
                 gmail.clone(),
                 label_id.to_string(),
                 label_name.to_string(),
+                failed_dir.clone(),
                 config.pop3.delete_after_success,
             ));
         }
@@ -158,6 +163,7 @@ pub async fn process_account(
             MessageOutcome::Imported => processed += 1,
             MessageOutcome::SkippedDoneUidl => skipped_done_uidl += 1,
             MessageOutcome::SkippedDuplicateSha => skipped_duplicate_sha += 1,
+            MessageOutcome::Failed => failed += 1,
         }
         if let Some(msg_num) = result.delete_msg_num {
             delete_msg_nums.push(msg_num);
@@ -177,6 +183,7 @@ pub async fn process_account(
         imported_count = processed,
         skipped_done_uidl,
         skipped_duplicate_sha,
+        failed_count = failed,
         retr_failed_count = retr_failed,
         deleted_count,
         elapsed_secs = start.elapsed().as_secs_f64(),
@@ -205,6 +212,7 @@ async fn process_message(
     gmail: GmailClient,
     label_id: String,
     label_name: String,
+    failed_dir: PathBuf,
     delete_after_success: bool,
 ) -> Result<ProcessResult> {
     let span = info_span!(
@@ -238,10 +246,37 @@ async fn process_message(
             PendingClaim::Claimed => {}
         }
 
-        let gmail_msg_id = gmail.import_message(&raw).await.context("gmail import")?;
+        let gmail_msg_id = match gmail.import_message(&raw).await.context("gmail import") {
+            Ok(gmail_msg_id) => gmail_msg_id,
+            Err(err) => {
+                return handle_message_failure(
+                    &state,
+                    &failed_dir,
+                    &account_id,
+                    &msg,
+                    &raw,
+                    &sha256,
+                    "gmail_import",
+                    err,
+                )
+                .await;
+            }
+        };
         record_gmail_msg_id(&gmail_msg_id);
 
-        apply_label(&gmail, &gmail_msg_id, &label_id, &label_name).await?;
+        if let Err(err) = apply_label(&gmail, &gmail_msg_id, &label_id, &label_name).await {
+            return handle_message_failure(
+                &state,
+                &failed_dir,
+                &account_id,
+                &msg,
+                &raw,
+                &sha256,
+                "gmail_label",
+                err,
+            )
+            .await;
+        }
 
         state
             .mark_done(&account_id, &msg.uidl, &sha256, &gmail_msg_id)
@@ -254,6 +289,95 @@ async fn process_message(
     }
     .instrument(span)
     .await
+}
+
+async fn handle_message_failure(
+    state: &StateStore,
+    failed_dir: &Path,
+    account_id: &str,
+    msg: &crate::pop3::Pop3Message,
+    raw: &[u8],
+    sha256: &str,
+    stage: &'static str,
+    err: anyhow::Error,
+) -> Result<ProcessResult> {
+    let archive_path = archive_failed_message(failed_dir, account_id, &msg.uidl, sha256, raw);
+    match &archive_path {
+        Ok(path) => error!(
+            stage,
+            archive_path = %path.display(),
+            error = %err,
+            "message_processing_failed"
+        ),
+        Err(archive_err) => error!(
+            stage,
+            archive_error = %archive_err,
+            error = %err,
+            "message_processing_failed"
+        ),
+    }
+
+    let failure_text = format!("{stage}: {err}");
+    state
+        .mark_failed(account_id, &msg.uidl, sha256, &failure_text)
+        .await?;
+
+    Ok(ProcessResult {
+        outcome: MessageOutcome::Failed,
+        delete_msg_num: None,
+    })
+}
+
+fn archive_failed_message(
+    failed_dir: &Path,
+    account_id: &str,
+    uidl: &str,
+    sha256: &str,
+    raw: &[u8],
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(failed_dir)?;
+    let sha256_prefix = &sha256[..sha256.len().min(12)];
+    let timestamp = chrono_like_timestamp();
+    let file_name = format!(
+        "{timestamp}_{account_id}_{}_{}.eml",
+        sanitize_path_component(uidl),
+        sha256_prefix
+    );
+    let path = failed_dir.join(file_name);
+    std::fs::write(&path, raw)?;
+    Ok(path)
+}
+
+fn failed_messages_dir(db_path: &Path) -> PathBuf {
+    let state_dir = db_path.parent().unwrap_or_else(|| Path::new("."));
+    let app_dir = if state_dir.file_name().is_some_and(|name| name == "state") {
+        state_dir.parent().unwrap_or(state_dir)
+    } else {
+        state_dir
+    };
+    app_dir.join("logs").join("failed")
+}
+
+fn sanitize_path_component(value: &str) -> String {
+    value
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn chrono_like_timestamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}_{:09}", now.as_secs(), now.subsec_nanos())
 }
 
 async fn apply_label(
