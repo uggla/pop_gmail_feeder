@@ -3,7 +3,7 @@ Description=Schedule Free POP3 to Gmail importer
 
 [Timer]
 OnBootSec=5m
-OnUnitActiveSec=15m
+OnUnitActiveSec=20m
 Persistent=true
 
 [Install]

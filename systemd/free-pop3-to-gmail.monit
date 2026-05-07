@@ -1,0 +1,2 @@
+check program free_pop3_to_gmail with path "/opt/free-pop3-to-gmail/systemd/check-free-pop3-to-gmail.sh"
+  if status != 0 then alert

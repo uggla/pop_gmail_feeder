@@ -5,9 +5,10 @@ After=network-online.target
 
 [Service]
 Type=oneshot
+User=uggla
 WorkingDirectory=/opt/free-pop3-to-gmail
-EnvironmentFile=/opt/free-pop3-to-gmail/systemd/free-pop3-to-gmail.env
-ExecStart=/opt/free-pop3-to-gmail/free-pop3-to-gmail
+EnvironmentFile=-/opt/free-pop3-to-gmail/.env
+ExecStart=/opt/free-pop3-to-gmail/systemd/free-pop3-to-gmail-run.sh
 
 [Install]
 WantedBy=multi-user.target
