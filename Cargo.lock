@@ -589,7 +589,7 @@ dependencies = [
 
 [[package]]
 name = "free-pop3-to-gmail"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -605,13 +605,11 @@ dependencies = [
  "sha2 0.11.0",
  "sqlx",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tokio-native-tls",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
- "tracing-tree",
  "wiremock",
  "yup-oauth2",
 ]
@@ -2810,19 +2808,6 @@ dependencies = [
  "tracing",
  "tracing-core",
  "tracing-log",
-]
-
-[[package]]
-name = "tracing-tree"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac87aa03b6a4d5a7e4810d1a80c19601dbe0f8a837e9177f23af721c7ba7beec"
-dependencies = [
- "nu-ansi-term",
- "time",
- "tracing-core",
- "tracing-log",
- "tracing-subscriber",
 ]
 
 [[package]]
