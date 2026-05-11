@@ -387,7 +387,7 @@ async fn apply_label(
     label_name: &str,
 ) -> Result<()> {
     gmail
-        .add_label(gmail_msg_id, label_id)
+        .add_labels(gmail_msg_id, &[label_id, "UNREAD", "INBOX"])
         .await
         .context("gmail label")?;
     info!(label = %label_name, "gmail_label_applied");

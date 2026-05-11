@@ -118,10 +118,10 @@ impl GmailClient {
         Ok(resp.id)
     }
 
-    pub async fn add_label(&self, msg_id: &str, label_id: &str) -> Result<()> {
+    pub async fn add_labels(&self, msg_id: &str, label_ids: &[&str]) -> Result<()> {
         let url = format!("{}/users/me/messages/{}/modify", self.base_url, msg_id);
         let req = ModifyRequest {
-            add_label_ids: vec![label_id.to_string()],
+            add_label_ids: label_ids.iter().map(|label_id| (*label_id).to_string()).collect(),
         };
 
         let _: serde_json::Value = self
@@ -224,7 +224,7 @@ struct ModifyRequest {
 #[cfg(test)]
 mod tests {
     use super::GmailClient;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{body_json, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
@@ -251,5 +251,25 @@ mod tests {
         let client = GmailClient::new_with_token(format!("{}/gmail/v1", server.uri()), "token".into());
         let label_id = client.ensure_label("Imported/Free").await.unwrap();
         assert_eq!(label_id, "label1");
+    }
+
+    #[tokio::test]
+    async fn add_labels_sends_all_requested_labels() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/gmail/v1/users/me/messages/msg1/modify"))
+            .and(body_json(serde_json::json!({
+                "addLabelIds": ["label1", "UNREAD", "INBOX"]
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+
+        let client = GmailClient::new_with_token(format!("{}/gmail/v1", server.uri()), "token".into());
+        client
+            .add_labels("msg1", &["label1", "UNREAD", "INBOX"])
+            .await
+            .unwrap();
     }
 }
