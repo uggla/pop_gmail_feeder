@@ -5,6 +5,7 @@ use base64::Engine;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+use std::sync::Once;
 use tokio::time::{sleep, Duration};
 use tracing::debug;
 use yup_oauth2::authenticator::Authenticator;
@@ -60,6 +61,7 @@ pub struct GmailClient {
 
 impl GmailClient {
     pub async fn new_from_oauth(config: &GmailConfig) -> Result<Self> {
+        install_rustls_ring_provider();
         let secret = read_application_secret(&config.oauth_client_secret_path).await?;
         let auth = InstalledFlowAuthenticator::builder(secret, InstalledFlowReturnMethod::HTTPRedirect)
             .persist_tokens_to_disk(&config.oauth_token_cache_path)
@@ -81,6 +83,7 @@ impl GmailClient {
     }
 
     pub fn new_with_token(base_url: String, token: String) -> Self {
+        install_rustls_ring_provider();
         Self {
             client: Client::new(),
             base_url,
@@ -185,6 +188,14 @@ impl GmailClient {
             return Ok(parsed);
         }
     }
+}
+
+fn install_rustls_ring_provider() {
+    static INIT: Once = Once::new();
+
+    INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
 }
 
 #[derive(Debug, Deserialize)]
